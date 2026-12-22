@@ -165,30 +165,7 @@ jobs:
 
                 # Helper batch to copy Mesa opengl32.dll next to Java/TLauncher runtimes
                 $helperBat = @"
-@echo off
-setlocal
-set "MESA_DLL=C:\Mesa\opengl32.dll"
-if not exist "%MESA_DLL%" (
-  echo [WARN] C:\Mesa\opengl32.dll not found.
-  pause
-  exit /b 1
-)
-for /r "C:\Users\RDP\AppData\Roaming\.tlauncher" %%F in (javaw.exe) do (
-  copy /Y "%MESA_DLL%" "%%~dpFopengl32.dll" >nul
-)
-for /r "C:\Program Files\Java" %%F in (javaw.exe) do (
-  copy /Y "%MESA_DLL%" "%%~dpFopengl32.dll" >nul
-)
-set "PATH=C:\Mesa;%PATH%"
-echo Mesa OpenGL DLL synced to Java runtimes.
-if exist "%USERPROFILE%\Desktop\TLauncher.exe" start "" "%USERPROFILE%\Desktop\TLauncher.exe"
-endlocal
-"@
-                Set-Content -Path "$desktopPath\Run-TLauncher-Mesa.bat" -Value $helperBat -Encoding ASCII
 
-                Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
-                Write-Host "✅ Downloads.bat copied to $downloadPath"
-                cmd /c $downloadPath
                 Write-Host "✅ Downloads.bat executed successfully"
                 break
               }
