@@ -1,0 +1,209 @@
+name: Windows RDP + Tailscale + OpenGL & GPU Support
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'Runner label (windows-2022 or self-hosted GPU runner)'
+        required: true
+        default: 'windows-2022'
+
+jobs:
+  secure-rdp:
+    runs-on: ${{ github.event.inputs.runner_label }}
+    timeout-minutes: 350
+
+    steps:
+      - name: Detect Physical Graphics Card & Install GPU Drivers (If Present)
+        shell: pwsh
+        run: |
+          Write-Host "=== Checking System Graphics Adapters ==="
+          $gpus = Get-CimInstance Win32_VideoController
+          $gpus | Format-Table Name, AdapterRAM, DriverVersion -AutoSize
+
+          if ($gpus.Name -match "NVIDIA") {
+            Write-Host "NVIDIA GPU detected! Installing NVIDIA GPU utilities/drivers..."
+            choco install nvidia-display-driver -y --no-progress || Write-Host "Driver already present or skipped."
+          } elseif ($gpus.Name -match "AMD|Radeon") {
+            Write-Host "AMD GPU detected!"
+          } else {
+            Write-Host "No dedicated physical GPU detected (Virtual Display Adapter). Installing Mesa3D OpenGL..."
+          }
+
+      - name: Install Mesa3D OpenGL Driver (Headless / RDP Support)
+        shell: pwsh
+        run: |
+          $mesaRoot = "C:\Mesa"
+          New-Item -ItemType Directory -Path $mesaRoot -Force | Out-Null
+
+          # Query latest pal1000/mesa-dist-win release asset (MSVC x64)
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "gh-actions" }
+          $asset = $release.assets | Where-Object { $_.name -match "release-msvc.*\.7z$|release-msvc.*\.zip$" } | Select-Object -First 1
+
+          if (-not $asset) {
+            Write-Warning "Could not locate Mesa MSVC asset automatically; skipping Mesa download."
+            exit 0
+          }
+
+          $archivePath = Join-Path $env:TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath -UseBasicParsing
+
+          # 7-Zip is pre-installed on GitHub Windows runners
+          & "C:\Program Files\7-Zip\7z.exe" x $archivePath -o"$mesaRoot" -y | Out-Null
+          Remove-Item $archivePath -Force
+
+          # Locate x64 opengl32.dll and expose a predictable path
+          $dll = Get-ChildItem -Path $mesaRoot -Recurse -Filter "opengl32.dll" |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Select-Object -First 1
+
+          if ($dll) {
+            Copy-Item -Path $dll.FullName -Destination "$mesaRoot\opengl32.dll" -Force
+            Write-Host "✅ Mesa opengl32.dll ready at: $mesaRoot\opengl32.dll"
+          } else {
+            Write-Warning "x64 opengl32.dll not found inside extracted Mesa archive."
+          }
+
+      - name: Configure Core RDP & Hardware GPU Acceleration Policies
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+
+          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (-not (Test-Path $tsPolicy)) {
+            New-Item -Path $tsPolicy -Force | Out-Null
+          }
+          New-ItemProperty -Path $tsPolicy -Name "bEnumerateHWBeforeSW" -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $tsPolicy -Name "fEnableWddmDriver" -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $tsPolicy -Name "AVC444ModePreferred" -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $tsPolicy -Name "AVCHardwareEncodePreferred" -Value 1 -PropertyType DWord -Force | Out-Null
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User
+        shell: pwsh
+        run: |
+          $password = "${{ secrets.RDP_PASS }}"
+          if ([string]::IsNullOrWhiteSpace($password)) {
+            Write-Error "RDP_PASS secret is missing or empty."
+            exit 1
+          }
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          } else {
+            Set-LocalUser -Name "RDP" -Password $securePass
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --unattended
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+            $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null
+            if (-not $tsIP) { Start-Sleep -Seconds 5 }
+            $retries++
+          }
+
+          if (-not $tsIP) {
+            Write-Error "Tailscale IP not assigned. Check your TAILSCALE_AUTHKEY secret."
+            exit 1
+          }
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+            Write-Error "TCP connection to RDP port 3389 failed"
+            exit 1
+          }
+          Write-Host "✅ TCP connectivity successful!"
+
+      - name: Maintain Connection + Watch RDP User & Run Startup Script
+        shell: pwsh
+        run: |
+          Write-Host "`n=========================================="
+          Write-Host "Tailscale RDP Address : $env:TAILSCALE_IP"
+          Write-Host "Username              : RDP"
+          Write-Host "==========================================`n"
+
+          $rdpProfile = "C:\Users\RDP"
+          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $desktopPath = "$rdpProfile\Desktop"
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $downloadPath = "$startupPath\Downloads.bat"
+
+          while ($true) {
+            if (Test-Path $rdpProfile) {
+              try {
+                New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
+                New-Item -ItemType Directory -Path $desktopPath -Force | Out-Null
+
+                # Helper batch to copy Mesa opengl32.dll next to Java/TLauncher runtimes
+                $helperBat = @"
+@echo off
+setlocal
+set "MESA_DLL=C:\Mesa\opengl32.dll"
+if not exist "%MESA_DLL%" (
+  echo [WARN] C:\Mesa\opengl32.dll not found.
+  pause
+  exit /b 1
+)
+for /r "C:\Users\RDP\AppData\Roaming\.tlauncher" %%F in (javaw.exe) do (
+  copy /Y "%MESA_DLL%" "%%~dpFopengl32.dll" >nul
+)
+for /r "C:\Program Files\Java" %%F in (javaw.exe) do (
+  copy /Y "%MESA_DLL%" "%%~dpFopengl32.dll" >nul
+)
+set "PATH=C:\Mesa;%PATH%"
+echo Mesa OpenGL DLL synced to Java runtimes.
+if exist "%USERPROFILE%\Desktop\TLauncher.exe" start "" "%USERPROFILE%\Desktop\TLauncher.exe"
+endlocal
+"@
+                Set-Content -Path "$desktopPath\Run-TLauncher-Mesa.bat" -Value $helperBat -Encoding ASCII
+
+                Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+                Write-Host "✅ Downloads.bat copied to $downloadPath"
+                cmd /c $downloadPath
+                Write-Host "✅ Downloads.bat executed successfully"
+                break
+              }
+              catch {
+                Write-Host "❌ Error copying or executing Downloads.bat: $($_.Exception.Message)"
+                break
+              }
+            }
+            else {
+              Write-Host "[$(Get-Date)] Waiting for RDP user login to create profile..."
+              Start-Sleep -Seconds 15
+            }
+          }
+
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP + OpenGL Active - Cancel workflow to stop"
+            Start-Sleep -Seconds 300
+                }
